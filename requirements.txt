@@ -1,0 +1,14 @@
+# Core TTS engine (รวม onnxruntime + ข้อมูล espeak-ng สำหรับภาษาส่วนใหญ่มาให้แล้ว)
+#   [th] = ส่วนภาษาไทย (tltk, pandas) · [ja] = ส่วนภาษาญี่ปุ่น (pyopenjtalk-plus)
+#   ภาษาจีนต้องติดตั้งเพิ่ม (แพ็กเกจหนัก): pip install "piper-tts[zh]"
+piper-tts[th,ja]>=1.8,<2.0
+
+# Audio processing (pitch shift) and playback
+numpy>=1.24
+sounddevice>=0.4.6
+
+# จำเป็นต่อ tltk (ส่วนภาษาไทย) ที่ไม่ได้ประกาศ dependency นี้ไว้เอง
+requests>=2.28
+
+# MP3 encoding (no external ffmpeg needed)
+lameenc>=1.7

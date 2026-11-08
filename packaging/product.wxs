@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  product.wxs — ตัวติดตั้ง MSI ของ voice-toner (WiX 3.x)
+  รายการไฟล์โปรแกรมถูกสร้างอัตโนมัติด้วย heat.exe → app-files.wxs
+  ดู packaging/build_msi.py สำหรับขั้นตอน build ทั้งหมด
+-->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*"
+           Name="voice-toner"
+           Language="1033"
+           Version="1.0.0"
+           Manufacturer="voice-toner project"
+           UpgradeCode="e1ada8a5-44bf-4e9f-852d-63231a3d3ea8">
+    <Package InstallerVersion="200" Compressed="yes" InstallScope="perMachine"
+             Description="Offline Multi-Language Text-to-Speech" />
+    <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Feature Id="ProductFeature" Title="voice-toner" Level="1" Absent="disallow">
+      <ComponentGroupRef Id="AppFiles" />
+      <ComponentRef Id="StartMenuShortcut" />
+    </Feature>
+
+    <UI>
+      <UIRef Id="WixUI_InstallDir" />
+      <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" />
+    </UI>
+  </Product>
+
+  <Fragment>
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLFOLDER" Name="voice-toner" />
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Directory Id="AppMenuFolder" Name="voice-toner" />
+      </Directory>
+    </Directory>
+  </Fragment>
+
+  <Fragment>
+    <DirectoryRef Id="AppMenuFolder">
+      <Component Id="StartMenuShortcut" Guid="7c3e2f61-9b8a-4d25-a6c4-1e0f5b8d9a72">
+        <Shortcut Id="AppStartMenuShortcut"
+                  Name="voice-toner"
+                  Description="Offline Multi-Language Text-to-Speech"
+                  Target="[INSTALLFOLDER]voice-toner.exe"
+                  WorkingDirectory="INSTALLFOLDER" />
+        <RemoveFolder Id="RemoveAppMenuFolder" On="uninstall" />
+        <RegistryValue Root="HKCU" Key="Software\voice-toner" Name="installed"
+                       Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+  </Fragment>
+</Wix>

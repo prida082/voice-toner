@@ -1,0 +1,35 @@
+# ------------------------------------------------ Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# ------------------------------------------------ Build outputs (สร้างใหม่ได้ด้วย build_exe.bat / build_msi.bat)
+build/
+dist/
+*.msi
+*-portable.zip
+smoke_result.json
+
+# WiX toolset — ดาวน์โหลดใหม่ได้ วิธีอยู่ใน packaging/README.md
+build-tools/
+
+# ------------------------------------------------ ค่าตั้งและข้อมูลที่โปรแกรมสร้างเอง
+settings.json      # ค่าปรับแต่งเสียงของผู้ใช้
+cache/             # แคชแคตตาล็อกเสียง
+output/*           # ไฟล์เสียงที่ export
+!output/.gitkeep
+
+# โมเดลเสียง (ดาวน์โหลดด้วย download_voices.py หรือแพ็กเสียงพื้นฐาน)
+models/*.onnx
+models/*.onnx.json
+
+# ------------------------------------------------ IDE / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
