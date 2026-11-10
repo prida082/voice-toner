@@ -58,8 +58,11 @@ STRINGS = {
     "menu_add_files": ("เพิ่มโมเดลจากไฟล์…", "Add models from files…"),
     "menu_refresh": ("รีเฟรชรายชื่อเสียง", "Refresh voice list"),
     "menu_open_models": ("เปิดโฟลเดอร์ models/", "Open models/ folder"),
+    "menu_open_bundled_models": ("เปิดโฟลเดอร์โมเดลที่มากับโปรแกรม", "Open bundled models folder"),
     "menu_open_output": ("เปิดโฟลเดอร์ output/", "Open output/ folder"),
     "menu_help": ("ช่วยเหลือ", "Help"),
+    "menu_open_data": ("เปิดโฟลเดอร์ข้อมูลผู้ใช้", "Open data folder"),
+    "menu_open_log": ("เปิดโฟลเดอร์ log", "Open log folder"),
     "menu_about": ("เกี่ยวกับโปรแกรม…", "About…"),
     "menu_language": ("🌐 ภาษา / Language", "🌐 ภาษา / Language"),
     "frame_voice": ("เลือกเสียง", "Select voice"),
@@ -158,14 +161,31 @@ STRINGS = {
                     "(4 voices: Thai female, English male & female, Japanese male ~270 MB)\n\n"
                     "Or click 'No' to pick voices later / add your own .onnx files."),
     "dlg_about_title": ("เกี่ยวกับ voice-toner", "About voice-toner"),
-    "dlg_about": ("voice-toner — Offline Multi-Language TTS\n\n"
+    "dlg_about": ("voice-toner {version} — Offline Multi-Language TTS\n"
+                  "โหมด: {mode}\n\n"
                   "แปลงข้อความเป็นเสียงพูดทั้งหมดบนเครื่องของคุณ (ออฟไลน์ 100%)\n"
                   "ใช้เอนจิน Piper TTS (ONNX) · หน้าจอ Tkinter · เข้ารหัส MP3 ด้วย LAME\n\n"
+                  "โฟลเดอร์ข้อมูล: {data}\n"
+                  "โมเดลผู้ใช้: {models}\n"
+                  "โมเดลที่มากับโปรแกรม: {bundled}\n"
+                  "Log: {log}\n\n"
                   "โมเดลเสียงมีลิขสิทธิ์ตามที่ผู้ฝึกแต่ละโมเดลกำหนด ตรวจดูได้จากไฟล์ MODEL_CARD",
-                  "voice-toner — Offline Multi-Language TTS\n\n"
+                  "voice-toner {version} — Offline Multi-Language TTS\n"
+                  "Mode: {mode}\n\n"
                   "Converts text to speech entirely on your machine (100% offline).\n"
                   "Engine: Piper TTS (ONNX) · UI: Tkinter · MP3 encoding: LAME\n\n"
+                  "Data folder: {data}\n"
+                  "User models: {models}\n"
+                  "Bundled models: {bundled}\n"
+                  "Log: {log}\n\n"
                   "Each voice model has its own license — see its MODEL_CARD file."),
+    "mode_source": ("ซอร์สโค้ด (พัฒนา)", "Source (development)"),
+    "mode_portable": ("พกพา", "Portable"),
+    "mode_installed": ("ติดตั้งในเครื่อง", "Installed"),
+    "dlg_internal": ("เกิดข้อผิดพลาดภายในโปรแกรม:\n{msg}\n\nดูรายละเอียดได้ในโฟลเดอร์ log",
+                     "An internal error occurred:\n{msg}\n\nSee the log folder for details."),
+    "dlg_data_dir_error": ("สร้างโฟลเดอร์ข้อมูลไม่สำเร็จ:\n{path}\n\n{msg}",
+                           "Cannot create the data folder:\n{path}\n\n{msg}"),
     # ------------------------------------------------ เพิ่มโมเดลจากไฟล์
     "add_dialog_title": ("เลือกไฟล์โมเดลเสียง (.onnx)", "Select voice model files (.onnx)"),
     "add_result_title": ("เพิ่มโมเดลจากไฟล์", "Add models from files"),
@@ -173,6 +193,7 @@ STRINGS = {
     "add_no_json": ("{name} (ไม่พบไฟล์คู่ {json})", "{name} (missing companion file {json})"),
     "add_summary": ("เพิ่มแล้ว {n} โมเดล:\n{list}", "Added {n} model(s):\n{list}"),
     "add_skipped": ("ข้าม {n} รายการ:\n{list}", "Skipped {n} item(s):\n{list}"),
+    "add_failed": ("คัดลอกไม่สำเร็จ {n} รายการ:\n{list}", "Failed to copy {n} item(s):\n{list}"),
     "add_none": ("ไม่มีรายการใดถูกเพิ่ม", "Nothing was added"),
     # ------------------------------------------------ เสียงจำลอง / ข้อมูลเสียง
     "variant_male_sim": ("ชาย·จำลอง", "Male sim"),
@@ -192,12 +213,37 @@ STRINGS = {
     "mgr_header_size": ("ขนาด", "Size"),
     "mgr_header_status": ("สถานะ", "Status"),
     "row_installed": ("ติดตั้งแล้ว", "Installed"),
+    "row_bundled": ("มากับโปรแกรม", "Bundled"),
     "row_queued": ("รอดาวน์โหลด", "Queued"),
     "row_not_installed": ("ยังไม่ติดตั้ง", "Not installed"),
     "mgr_btn_download": ("ดาวน์โหลดที่เลือก", "Download selected"),
     "mgr_btn_starter": ("⭐ แพ็กพื้นฐาน (2 ชาย-2 หญิง)", "⭐ Starter pack (2M / 2F)"),
+    "mgr_btn_cancel": ("✕ ยกเลิก", "✕ Cancel"),
     "mgr_btn_delete": ("🗑 ลบโมเดลที่เลือก", "🗑 Delete selected"),
+    "mgr_btn_verify": ("🔎 ตรวจสอบไฟล์", "🔎 Verify files"),
     "mgr_ctx_delete": ("🗑 ลบโมเดลนี้", "🗑 Delete this model"),
+    "mgr_cancelling": ("กำลังยกเลิกการดาวน์โหลด…", "Cancelling download…"),
+    "mgr_cancelled": ("ยกเลิกการดาวน์โหลดแล้ว", "Download cancelled"),
+    "mgr_verifying": ("กำลังตรวจสอบไฟล์ {n} รายการ…", "Verifying {n} file(s)…"),
+    "mgr_verify_title": ("ตรวจสอบโมเดลเสียง", "Verify voice models"),
+    "mgr_verify_ok": ("✓ ผ่านการตรวจสอบ {n} รายการ", "{n} model(s) passed verification"),
+    "mgr_verify_bad": ("✗ ไม่ผ่าน {n} รายการ", "{n} model(s) failed verification"),
+    "mgr_verify_none_title": ("ยังไม่ได้เลือก", "Nothing selected"),
+    "mgr_verify_none": ("เลือกแถวโมเดลที่ติดตั้งแล้วก่อนกดตรวจสอบ",
+                        "Select an installed model row before verifying"),
+    "mgr_verify_repair_title": ("ซ่อมแซมไฟล์", "Repair files"),
+    "mgr_verify_repair": ("ดาวน์โหลดใหม่สำหรับโมเดลที่เสียหาย:\n{list}\n\nดำเนินการต่อ?",
+                          "Re-download the damaged model(s)?\n{list}\n\nContinue?"),
+    "mgr_delete_bundled_title": ("โมเดลที่มากับโปรแกรม", "Bundled models"),
+    "mgr_delete_bundled": ("โมเดลเหล่านี้ติดตั้งมากับโปรแกรมและลบไม่ได้:\n{list}\n\n"
+                           "หากต้องการแทนที่ ให้ใช้เมนู 'เพิ่มโมเดลจากไฟล์…' เลือกไฟล์ชื่อเดียวกัน "
+                           "(จะถูกเก็บในโฟลเดอร์ข้อมูลผู้ใช้และใช้แทนโมเดลที่มากับโปรแกรม)",
+                           "These models ship with the app and cannot be deleted:\n{list}\n\n"
+                           "To override one, use 'Add models from files…' with a file of the same name "
+                           "(it will be stored in your user data folder and take precedence)."),
+    "mgr_close_downloading_title": ("กำลังดาวน์โหลดอยู่", "Download in progress"),
+    "mgr_close_downloading": ("กำลังดาวน์โหลดโมเดลอยู่ ต้องการยกเลิกและปิดหน้าต่างนี้หรือไม่?",
+                              "A download is still running. Cancel it and close this window?"),
     "mgr_loading_catalog": ("กำลังโหลดแคตตาล็อกเสียง…", "Loading voice catalog…"),
     "mgr_catalog_fail": ("โหลดแคตตาล็อกไม่สำเร็จ (ต้องมีอินเทอร์เน็ต)",
                          "Failed to load the catalog (internet required)"),

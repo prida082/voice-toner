@@ -16,10 +16,12 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import logging
 import math
 import os
 import queue
 import shutil
+import sys
 import threading
 import time
 import tkinter as tk
@@ -30,15 +32,15 @@ from typing import Optional
 import numpy as np
 
 import i18n
+import logging_config
 import paths
 import voice_catalog
 from i18n import t, tf
+from paths import MODELS_DIR, OUTPUT_DIR
 from tts_engine import (
     DEFAULT_PITCH,
     DEFAULT_SPEED,
     DEFAULT_VOLUME,
-    MODELS_DIR,
-    OUTPUT_DIR,
     PiperTTS,
     TtsError,
     VOICE_VARIANTS,
@@ -48,6 +50,9 @@ from tts_engine import (
     save_settings,
     stop_audio,
 )
+from version import __version__
+
+log = logging.getLogger(__name__)
 
 APP_TITLE_KEY = "app_title"
 GENDER_FILTER_KEYS = ["all", "male", "female"]  # label ได้จาก t("filter_<key>")
@@ -68,6 +73,9 @@ class ModelManagerDialog(tk.Toplevel):
         self.queue: queue.Queue = queue.Queue()
         self.catalog: Optional[dict] = None
         self.downloading = False
+        self.verifying = False
+        self.cancel_event = threading.Event()
+        self._closing = False
         self.auto_starter = auto_starter
         self.queued: set[str] = set()  # เสียงที่ผู้ใช้ติ๊กเลือกไว้เพื่อดาวน์โหลด
 
@@ -122,8 +130,12 @@ class ModelManagerDialog(tk.Toplevel):
         self.download_btn.pack(side="left")
         self.starter_btn = ttk.Button(bottom, text=t("mgr_btn_starter"), command=self.install_starter)
         self.starter_btn.pack(side="left", padx=6)
+        self.cancel_btn = ttk.Button(bottom, text=t("mgr_btn_cancel"), command=self.cancel_download, state="disabled")
+        self.cancel_btn.pack(side="left")
         self.delete_btn = ttk.Button(bottom, text=t("mgr_btn_delete"), command=self.delete_installed)
-        self.delete_btn.pack(side="left")
+        self.delete_btn.pack(side="left", padx=6)
+        self.verify_btn = ttk.Button(bottom, text=t("mgr_btn_verify"), command=self.verify_selected)
+        self.verify_btn.pack(side="left")
         self.progress = ttk.Progressbar(bottom, length=150, mode="determinate")
         self.progress.pack(side="left", padx=10)
         self.status_label = ttk.Label(bottom, text=t("mgr_loading_catalog"))
@@ -134,6 +146,7 @@ class ModelManagerDialog(tk.Toplevel):
         self.ctx_menu.add_command(label=t("mgr_ctx_delete"), command=self.delete_installed)
         self.tree.bind("<Button-3>", self._show_context_menu)
 
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(100, self.poll)
         threading.Thread(target=self._load_catalog, daemon=True).start()
 
@@ -145,6 +158,10 @@ class ModelManagerDialog(tk.Toplevel):
             langs = voice_catalog.list_languages(catalog)
             self.queue.put(("catalog", catalog, langs))
         except voice_catalog.CatalogError as exc:
+            log.warning("โหลดแคตตาล็อกเสียงไม่สำเร็จ: %s", exc)
+            self.queue.put(("catalog_error", str(exc)))
+        except Exception as exc:  # noqa: BLE001 — กัน worker ตายเงียบ
+            log.exception("โหลดแคตตาล็อกเสียงล้มเหลว")
             self.queue.put(("catalog_error", str(exc)))
 
     def refresh_lang_combo(self, langs: list[dict]) -> None:
@@ -172,7 +189,7 @@ class ModelManagerDialog(tk.Toplevel):
                 continue
             if needle and needle not in key.lower() and needle not in entry["language"].get("name_english", "").lower():
                 continue
-            if gender_sel != "any" and voice_catalog.gender_for(key, MODELS_DIR) != gender_sel:
+            if gender_sel != "any" and voice_catalog.gender_for(key, paths.MODEL_DIRS) != gender_sel:
                 continue
             values, tags = self._row_values(key)
             self.tree.insert("", "end", iid=key, values=values, tags=(tags,))
@@ -181,12 +198,13 @@ class ModelManagerDialog(tk.Toplevel):
     def _row_values(self, key: str) -> tuple[tuple, str]:
         """ค่าแถวของตาราง 1 รายการ + tag สี ตามสถานะ (ติดตั้งแล้ว/รอดาวน์โหลด/ปกติ)"""
         entry = self.catalog[key]
-        gender = voice_catalog.gender_for(key, MODELS_DIR)
+        gender = voice_catalog.gender_for(key, paths.MODEL_DIRS)
         size = voice_catalog.onnx_size_mb(entry)
         base = (key, entry["language"]["code"], i18n.gender_label(gender),
                 entry.get("quality", "-"), f"{size:.0f} MB")
-        if voice_catalog.is_downloaded(key, MODELS_DIR):
-            return ("☑", *base, t("row_installed")), "installed"
+        if voice_catalog.is_downloaded(key, paths.MODEL_DIRS):
+            status = t("row_bundled") if voice_catalog.is_bundled(key) else t("row_installed")
+            return ("☑", *base, status), "installed"
         if key in self.queued:
             return ("☑", *base, t("row_queued")), "queued"
         return ("☐", *base, t("row_not_installed")), "plain"
@@ -194,6 +212,16 @@ class ModelManagerDialog(tk.Toplevel):
     def _update_status_label(self) -> None:
         total = len(self.tree.get_children())
         self.status_label.config(text=tf("mgr_showing", n=total, q=len(self.queued)))
+
+    def _update_buttons(self) -> None:
+        """เปิด/ปิดปุ่มตามสถานะงานปัจจุบัน (ดาวน์โหลด/ตรวจสอบ/กำลังปิด)"""
+        idle = not self.downloading and not self.verifying and not self._closing
+        state = "normal" if idle else "disabled"
+        self.download_btn.config(state=state)
+        self.starter_btn.config(state=state)
+        self.delete_btn.config(state=state)
+        self.verify_btn.config(state=state)
+        self.cancel_btn.config(state="normal" if self.downloading else "disabled")
 
     def _on_tree_click(self, event) -> None:
         """กดที่คอลัมน์ checkbox เพื่อเลือก/ยกเลิกเสียงที่ยังไม่ติดตั้ง"""
@@ -206,7 +234,7 @@ class ModelManagerDialog(tk.Toplevel):
             self._toggle_queue(key)
 
     def _toggle_queue(self, key: str) -> None:
-        if voice_catalog.is_downloaded(key, MODELS_DIR):
+        if voice_catalog.is_downloaded(key, paths.MODEL_DIRS):
             return  # ติดตั้งอยู่แล้ว — checkbox ติดถาวร
         if key in self.queued:
             self.queued.discard(key)
@@ -218,7 +246,7 @@ class ModelManagerDialog(tk.Toplevel):
 
     def _show_context_menu(self, event) -> None:
         key = self.tree.identify_row(event.y)
-        if key and voice_catalog.is_downloaded(key, MODELS_DIR):
+        if key and voice_catalog.is_downloaded(key, paths.MODEL_DIRS):
             self.tree.selection_set(key)
             self.ctx_menu.tk_popup(event.x_root, event.y_root)
 
@@ -226,53 +254,92 @@ class ModelManagerDialog(tk.Toplevel):
         try:
             while True:
                 msg = self.queue.get_nowait()
-                if msg[0] == "catalog":
+                kind = msg[0]
+                if kind == "catalog":
                     self.catalog, langs = msg[1], msg[2]
                     self.refresh_lang_combo(langs)
                     self.refresh_tree()
                     if self.auto_starter:
                         self.auto_starter = False
                         self.install_starter()
-                elif msg[0] == "catalog_error":
+                elif kind == "catalog_error":
                     self.status_label.config(text=t("mgr_catalog_fail"))
                     messagebox.showerror(t("mgr_catalog_fail_title"), msg[1], parent=self)
-                elif msg[0] == "progress":
+                elif kind == "progress":
                     _stage, done, total = msg[1], msg[2], msg[3]
                     if total > 0:
+                        self.progress.config(mode="determinate")
                         self.progress["maximum"] = total
                         self.progress["value"] = done
-                elif msg[0] == "download_done":
-                    key, quiet = msg[1], msg[2]
-                    self.downloading = False
+                elif kind == "item_done":
+                    key = msg[1]
                     self.queued.discard(key)
-                    self.download_btn.config(state="normal")
-                    self.starter_btn.config(state="normal")
                     self.refresh_tree()
-                    self.app.refresh_voices(force=True)  # rescan models/ เพื่อรวมเสียงที่เพิ่งดาวน์โหลด
-                    if quiet:
-                        self.status_label.config(text=tf("mgr_done_item", key=key))
-                    else:
-                        messagebox.showinfo(t("mgr_downloaded_title"),
-                                            tf("mgr_downloaded", key=key), parent=self)
-                elif msg[0] == "download_error":
+                    self.app.refresh_voices(force=True)  # rescan เพื่อรวมเสียงที่เพิ่งดาวน์โหลด
+                    self.status_label.config(text=tf("mgr_done_item", key=key))
+                elif kind == "batch_done":
                     self.downloading = False
-                    self.download_btn.config(state="normal")
-                    self.starter_btn.config(state="normal")
+                    self.progress.stop()
+                    self.progress.config(mode="determinate", value=0)
+                    self._update_buttons()
+                elif kind == "download_cancelled":
+                    self.status_label.config(text=t("mgr_cancelled"))
+                elif kind == "download_error":
+                    self.status_label.config(text=t("mgr_fail_title"))
                     messagebox.showerror(t("mgr_fail_title"), msg[1], parent=self)
+                elif kind == "verify_result":
+                    self._on_verify_result(msg[1])
+                elif kind == "verify_error":
+                    self.verifying = False
+                    self.progress.stop()
+                    self.progress.config(mode="determinate", value=0)
+                    self._update_buttons()
+                    messagebox.showerror(t("mgr_verify_title"), msg[1], parent=self)
         except queue.Empty:
             pass
-        if self.winfo_exists():
+        if self._closing:
+            return
+        try:
+            alive = self.winfo_exists()
+        except tk.TclError:
+            return
+        if alive:
             self.after(100, self.poll)
 
-    # ------------------------------------------------ การดาวน์โหลด / ลบ
+    def _on_verify_result(self, results: list[tuple[str, bool, str]]) -> None:
+        self.verifying = False
+        self.progress.stop()
+        self.progress.config(mode="determinate", value=0)
+        self._update_buttons()
+
+        good = [(key, detail) for key, ok, detail in results if ok]
+        bad = [(key, detail) for key, ok, detail in results if not ok]
+        lines: list[str] = []
+        if good:
+            lines.append(tf("mgr_verify_ok", n=len(good)))
+        if bad:
+            lines.append(tf("mgr_verify_bad", n=len(bad)))
+            lines.extend(f"• {key}: {detail}" for key, detail in bad)
+        messagebox.showinfo(t("mgr_verify_title"), "\n".join(lines) or t("mgr_verify_none"), parent=self)
+
+        if bad:
+            bad_keys = [key for key, _detail in bad]
+            if messagebox.askyesno(
+                t("mgr_verify_repair_title"),
+                tf("mgr_verify_repair", list="\n".join(bad_keys)),
+                parent=self,
+            ):
+                self._download_keys(bad_keys)
+
+    # ------------------------------------------------ การดาวน์โหลด / ตรวจสอบ / ลบ
 
     def start_download(self) -> None:
-        if self.downloading:
+        if self.downloading or self.verifying:
             return
         # ลำดับความสำคัญ: รายการที่ติ๊ก ☑ ไว้ → แถวที่เลือก (แบบเดิม)
-        keys = [k for k in sorted(self.queued) if not voice_catalog.is_downloaded(k, MODELS_DIR)]
+        keys = [k for k in sorted(self.queued) if not voice_catalog.is_downloaded(k, paths.MODEL_DIRS)]
         if not keys:
-            keys = [k for k in self.tree.selection() if not voice_catalog.is_downloaded(k, MODELS_DIR)]
+            keys = [k for k in self.tree.selection() if not voice_catalog.is_downloaded(k, paths.MODEL_DIRS)]
         if not keys:
             messagebox.showinfo(t("mgr_no_selection_title"), t("mgr_no_selection"), parent=self)
             return
@@ -280,9 +347,9 @@ class ModelManagerDialog(tk.Toplevel):
 
     def install_starter(self) -> None:
         """ดาวน์โหลดเสียงพื้นฐาน (2 ชาย + 2 หญิง) ที่ยังขาดอยู่"""
-        if self.downloading:
+        if self.downloading or self.verifying:
             return
-        missing = voice_catalog.starter_missing(MODELS_DIR)
+        missing = voice_catalog.starter_missing(paths.MODEL_DIRS)
         if not missing:
             messagebox.showinfo(
                 t("mgr_starter_complete_title"),
@@ -294,51 +361,139 @@ class ModelManagerDialog(tk.Toplevel):
 
     def _download_keys(self, keys: list[str]) -> None:
         self.downloading = True
-        self.download_btn.config(state="disabled")
-        self.starter_btn.config(state="disabled")
+        self.cancel_event = threading.Event()
+        self.progress.stop()
+        self.progress.config(mode="determinate", value=0)
+        self._update_buttons()
         self.status_label.config(text=tf("mgr_downloading", n=len(keys)))
         threading.Thread(target=self._download_worker, args=(keys,), daemon=True).start()
 
+    def cancel_download(self) -> None:
+        if not self.downloading:
+            return
+        self.cancel_event.set()
+        self.cancel_btn.config(state="disabled")
+        self.status_label.config(text=t("mgr_cancelling"))
+
     def _download_worker(self, keys: list[str]) -> None:
+        cancelled = False
         try:
             for key in keys:
+                if self._closing or self.cancel_event.is_set():
+                    cancelled = True
+                    break
                 voice_catalog.download_voice(
-                    key, MODELS_DIR, catalog=self.catalog,
+                    key,
+                    MODELS_DIR,
+                    catalog=self.catalog,
+                    cancel_event=self.cancel_event,
                     progress_cb=lambda stage, done, total: self.queue.put(("progress", stage, done, total)),
                 )
-                self.queue.put(("download_done", key, True))
+                self.queue.put(("item_done", key))
+        except voice_catalog.DownloadCancelled:
+            cancelled = True
         except Exception as exc:  # noqa: BLE001 — แสดงเป็นหน้าต่างแจ้งเตือน
+            log.exception("ดาวน์โหลดโมเดลเสียงล้มเหลว")
             self.queue.put(("download_error", str(exc)))
+        finally:
+            if cancelled:
+                self.queue.put(("download_cancelled",))
+            self.queue.put(("batch_done",))
+
+    def verify_selected(self) -> None:
+        """ตรวจขนาด/md5 ของโมเดลที่เลือกกับแคตตาล็อก"""
+        if self.downloading or self.verifying:
+            return
+        if not self.catalog:
+            messagebox.showinfo(t("mgr_catalog_fail_title"), t("mgr_catalog_fail"), parent=self)
+            return
+        keys = [k for k in self.tree.selection() if voice_catalog.is_downloaded(k, paths.MODEL_DIRS)]
+        if not keys:
+            messagebox.showinfo(t("mgr_verify_none_title"), t("mgr_verify_none"), parent=self)
+            return
+        self.verifying = True
+        self.progress.config(mode="indeterminate")
+        self.progress.start(12)
+        self._update_buttons()
+        self.status_label.config(text=tf("mgr_verifying", n=len(keys)))
+        threading.Thread(target=self._verify_worker, args=(keys,), daemon=True).start()
+
+    def _verify_worker(self, keys: list[str]) -> None:
+        try:
+            results = [
+                (key, *voice_catalog.verify_voice(key, self.catalog, paths.MODEL_DIRS))
+                for key in keys
+            ]
+            self.queue.put(("verify_result", results))
+        except Exception as exc:  # noqa: BLE001
+            log.exception("ตรวจสอบไฟล์โมเดลล้มเหลว")
+            self.queue.put(("verify_error", str(exc)))
 
     def delete_installed(self) -> None:
-        """ลบไฟล์โมเดลที่ติดตั้งแล้ว (.onnx + .onnx.json) ของแถวที่เลือก"""
-        if self.downloading:
+        """ลบไฟล์โมเดลที่ผู้ใช้ดาวน์โหลดเอง (ไม่แตะโมเดลที่มากับโปรแกรม)"""
+        if self.downloading or self.verifying:
             return
-        keys = [k for k in self.tree.selection() if voice_catalog.is_downloaded(k, MODELS_DIR)]
-        if not keys:
+        installed = [k for k in self.tree.selection() if voice_catalog.is_downloaded(k, paths.MODEL_DIRS)]
+        if not installed:
             messagebox.showinfo(t("mgr_delete_none_title"), t("mgr_delete_none"), parent=self)
+            return
+
+        deletable = [k for k in installed if voice_catalog.is_user_downloaded(k)]
+        bundled = [k for k in installed if not voice_catalog.is_user_downloaded(k)]
+        if not deletable:
+            messagebox.showinfo(
+                t("mgr_delete_bundled_title"),
+                tf("mgr_delete_bundled", list="\n".join(bundled)),
+                parent=self,
+            )
             return
         if not messagebox.askyesno(
             t("mgr_delete_confirm_title"),
-            tf("mgr_delete_confirm", n=len(keys), list="\n".join(keys)),
+            tf("mgr_delete_confirm", n=len(deletable), list="\n".join(deletable)),
             parent=self,
         ):
             return
+
         removed, failed = [], []
-        for key in keys:
-            try:
-                (MODELS_DIR / f"{key}.onnx").unlink()
-                (MODELS_DIR / f"{key}.onnx.json").unlink()
+        for key in deletable:
+            removed_files, failed_files = voice_catalog.delete_voice(key, MODELS_DIR)
+            if removed_files:
                 self.queued.discard(key)
                 removed.append(key)
-            except OSError as exc:
-                failed.append(f"{key}: {exc}")
+            failed.extend(failed_files)
         self.app.refresh_voices(force=True)
         self.refresh_tree()
         if removed:
             self.status_label.config(text=tf("mgr_deleted", n=len(removed)))
         if failed:
             messagebox.showerror(t("mgr_delete_fail_title"), "\n".join(failed), parent=self)
+        if bundled:
+            messagebox.showinfo(
+                t("mgr_delete_bundled_title"),
+                tf("mgr_delete_bundled", list="\n".join(bundled)),
+                parent=self,
+            )
+
+    def _on_close(self) -> None:
+        if self.downloading:
+            if not messagebox.askyesno(
+                t("mgr_close_downloading_title"),
+                t("mgr_close_downloading"),
+                parent=self,
+            ):
+                return
+        self.shutdown()
+
+    def shutdown(self) -> None:
+        """ปิดหน้าต่างอย่างปลอดภัย (ยกเลิกดาวน์โหลดที่ค้างอยู่)"""
+        if self._closing:
+            return
+        self._closing = True
+        self.cancel_event.set()
+        try:
+            self.destroy()
+        except tk.TclError:
+            pass
 
 
 class App(tk.Tk):
@@ -362,6 +517,9 @@ class App(tk.Tk):
         self._phase_msg = ""      # ข้อความขั้นตอนปัจจุบัน ระหว่าง busy
         self._busy_t0: Optional[float] = None  # เวลาเริ่มประมวลผล (สำหรับนับวินาที)
         self._play_token = 0      # กัน event เล่นเสียงเก่าทับสถานะใหม่
+        self._job_id = 0          # กันผลลัพธ์จากงานสังเคราะห์รุ่นเก่ามาทับ UI
+        self._current_voice_key: Optional[str] = None
+        self.report_callback_exception = self._report_callback_exception
 
         self._build_menu()
         self._build_ui()
@@ -384,18 +542,23 @@ class App(tk.Tk):
         speed, pitch, volume = self.speed_var.get(), self.pitch_var.get(), self.volume_var.get()
         voice = self._selected_voice()
         voice_key = voice.key if voice else None
-        speaker_id = self._selected_speaker_id()
+        preset = getattr(self, "_active_preset", None)
+        speaker_name = self.speaker_var.get()
         lang_code = next((c for c, d in getattr(self, "_lang_display", {}).items()
                           if d == self.lang_var.get()), None)
         gender_key = self._current_gender_key()
         was_busy = self.busy
+        phase_msg = self._phase_msg
 
         self.lang = lang
         i18n.set_language(lang)
         self.title(t(APP_TITLE_KEY))
         # ปิดหน้าต่างย่อยทั้งหมด (รวมหน้าจัดการโมเดล) แล้วสร้าง UI หลักใหม่
         for child in self.winfo_children():
-            child.destroy()
+            if isinstance(child, tk.Toplevel) and hasattr(child, "shutdown"):
+                child.shutdown()
+            else:
+                child.destroy()
         self._build_menu()
         self._build_ui()
         self._attach_settings_traces()
@@ -403,6 +566,7 @@ class App(tk.Tk):
         # คืนสถานะ
         self.text_box.delete("1.0", "end-1c")
         self.text_box.insert("1.0", text)
+        self._text_dirty = True
         self.speed_var.set(speed)
         self.pitch_var.set(pitch)
         self.volume_var.set(volume)
@@ -410,18 +574,15 @@ class App(tk.Tk):
         if lang_code and lang_code in getattr(self, "_lang_display", {}):
             self.lang_var.set(self._lang_display[lang_code])
         self.gender_var.set(t(f"filter_{gender_key}" if gender_key else "filter_all"))
-        self._refresh_voice_combo()
-        if voice_key:
-            for display, v in self._voice_map.items():
-                if v.key == voice_key:
-                    self.voice_var.set(display)
-                    self._on_voice_changed()
-                    break
-            if speaker_id is not None and self.speaker_combo["values"]:
-                idx = min(speaker_id, len(self.speaker_combo["values"]) - 1)
-                self.speaker_combo.current(idx)
-                self._update_voice_info()
-        if not was_busy:
+        self._refresh_voice_combo(
+            preferred_key=voice_key,
+            preferred_preset=preset,
+            preferred_speaker=speaker_name,
+            apply_preset=False,
+        )
+        if was_busy:
+            self._set_busy(True, phase_msg, preserve_timer=True)
+        else:
             self._set_status(t("status_ready"), "idle")
         self._save_settings_now()
 
@@ -437,6 +598,11 @@ class App(tk.Tk):
         model_menu.add_command(label=t("menu_refresh"), command=lambda: self.refresh_voices(force=True))
         model_menu.add_separator()
         model_menu.add_command(label=t("menu_open_models"), command=lambda: self._open_folder(MODELS_DIR))
+        if paths.BUNDLED_MODELS_DIR != MODELS_DIR:
+            model_menu.add_command(
+                label=t("menu_open_bundled_models"),
+                command=lambda: self._open_folder(paths.BUNDLED_MODELS_DIR),
+            )
         model_menu.add_command(label=t("menu_open_output"), command=lambda: self._open_folder(OUTPUT_DIR))
         menubar.add_cascade(label=t("menu_models"), menu=model_menu)
 
@@ -449,6 +615,9 @@ class App(tk.Tk):
         menubar.add_cascade(label=t("menu_language"), menu=lang_menu)
 
         help_menu = tk.Menu(menubar, tearoff=0)
+        help_menu.add_command(label=t("menu_open_data"), command=lambda: self._open_folder(paths.APP_DATA_DIR))
+        help_menu.add_command(label=t("menu_open_log"), command=lambda: self._open_folder(paths.LOG_DIR))
+        help_menu.add_separator()
         help_menu.add_command(label=t("menu_about"), command=self._about)
         menubar.add_cascade(label=t("menu_help"), menu=help_menu)
         self.config(menu=menubar)
@@ -499,6 +668,9 @@ class App(tk.Tk):
         self.text_box = scrolledtext.ScrolledText(text_frame, height=9, wrap="word", undo=True)
         self.text_box.pack(fill="both", expand=True)
         self.text_box.insert("1.0", t("default_text"))
+        self.text_box.bind("<<Modified>>", self._on_text_modified)
+        self.text_box.edit_modified(False)
+        self._text_dirty = True
 
         # ---- แถวปรับแต่งเสียง
         settings_frame = ttk.LabelFrame(self, text=t("frame_settings"), padding=8)
@@ -653,6 +825,12 @@ class App(tk.Tk):
     # ------------------------------------------------ รายชื่อเสียง
 
     def refresh_voices(self, force: bool = False) -> None:
+        """สแกนรายชื่อเสียงใหม่โดยพยายามคงเสียง/ผู้พูด/pitch ที่ผู้ใช้เลือกไว้"""
+        voice = self._selected_voice()
+        preferred_key = voice.key if voice else None
+        preferred_preset = getattr(self, "_active_preset", None)
+        preferred_speaker = self.speaker_var.get() if hasattr(self, "speaker_var") else ""
+
         if force:
             self.engine.rescan()
         voices = self.engine.voices()
@@ -665,10 +843,19 @@ class App(tk.Tk):
             current = self.lang_var.get()
             if current not in self.lang_combo["values"]:
                 self.lang_combo.current(0)
-            self._refresh_voice_combo()
+            self._refresh_voice_combo(
+                preferred_key=preferred_key,
+                preferred_preset=preferred_preset,
+                preferred_speaker=preferred_speaker,
+                apply_preset=False,
+            )
         else:
             self.lang_combo["values"] = []
             self.voice_combo["values"] = []
+            self._voice_map = {}
+            self._pitch_presets = {}
+            self._active_preset = None
+            self._current_voice_key = None
             self._set_status(t("status_no_models"), "error")
 
     def _current_gender_key(self) -> Optional[str]:
@@ -682,7 +869,13 @@ class App(tk.Tk):
         value = {"male": "male", "female": "female"}.get(self._current_gender_key())
         return value
 
-    def _refresh_voice_combo(self) -> None:
+    def _refresh_voice_combo(
+        self,
+        preferred_key: Optional[str] = None,
+        preferred_preset: Optional[float] = None,
+        preferred_speaker: str = "",
+        apply_preset: bool = True,
+    ) -> None:
         gender = self._current_gender()
         lang = getattr(self, "_lang_display", {})
         lang_code = next((code for code, disp in lang.items() if disp == self.lang_var.get()), None)
@@ -703,8 +896,20 @@ class App(tk.Tk):
         self._voice_map = {d: v for d, v, _p in entries}
         self._pitch_presets = {d: p for d, _v, p in entries}
         if entries:
-            self.voice_combo.current(0)
-            self._on_voice_changed()
+            index = 0
+            if preferred_key:
+                # จับคู่เสียงเดิม + preset เดิมก่อน (variant vs เสียงปกติใช้ key เดียวกัน)
+                for i, (_display, v, preset) in enumerate(entries):
+                    if v.key == preferred_key and preset == preferred_preset:
+                        index = i
+                        break
+                else:
+                    for i, (_display, v, _preset) in enumerate(entries):
+                        if v.key == preferred_key:
+                            index = i
+                            break
+            self.voice_combo.current(index)
+            self._on_voice_changed(apply_preset=apply_preset, preferred_speaker=preferred_speaker)
         else:
             self.voice_combo.set("")
             self.speaker_combo.set("")
@@ -712,24 +917,28 @@ class App(tk.Tk):
             self.speaker_label.pack_forget()
             self.speaker_combo.pack_forget()
             self._active_preset = None
+            self._current_voice_key = None
             self._update_voice_info()
             self._cache = None
 
     def _selected_voice(self) -> Optional["object"]:
         return getattr(self, "_voice_map", {}).get(self.voice_var.get())
 
-    def _on_voice_changed(self) -> None:
+    def _on_voice_changed(self, apply_preset: bool = True, preferred_speaker: str = "") -> None:
         voice = self._selected_voice()
         if voice is None:
             return
         # เสียงจำลอง: ตั้ง pitch เริ่มต้นให้อัตโนมัติ (ผู้ใช้ปรับต่อได้)
         self._active_preset = self._pitch_presets.get(self.voice_var.get())
-        if self._active_preset:
+        if apply_preset and self._active_preset:
             self.pitch_var.set(self._active_preset)
         if voice.num_speakers > 1:
             names = voice.speaker_names or [tf("speaker_n", i=i) for i in range(voice.num_speakers)]
             self.speaker_combo["values"] = names
-            self.speaker_combo.current(0)
+            if preferred_speaker in names:
+                self.speaker_combo.set(preferred_speaker)
+            else:
+                self.speaker_combo.current(0)
             self.speaker_label.pack(side="left")
             self.speaker_combo.pack(side="left", padx=4)
         else:
@@ -737,6 +946,7 @@ class App(tk.Tk):
             self.speaker_combo["values"] = []
             self.speaker_label.pack_forget()
             self.speaker_combo.pack_forget()
+        self._current_voice_key = voice.key
         self._update_voice_info()
         self._cache = None
 
@@ -784,11 +994,36 @@ class App(tk.Tk):
             self._set_status(t("status_reset"), "ok")
 
     def _on_close(self) -> None:
-        """ปิดโปรแกรม: บันทึกค่าตั้งก่อนจบ"""
+        """ปิดโปรแกรม: บันทึกค่าตั้ง + ปิดหน้าต่างย่อยที่ค้างอยู่"""
         self._save_settings_now()
+        for child in self.winfo_children():
+            if isinstance(child, tk.Toplevel) and hasattr(child, "shutdown"):
+                child.shutdown()
+        log.info("ปิดโปรแกรม voice-toner")
         self.destroy()
 
+    def _report_callback_exception(self, exc, val, tb) -> None:
+        """ดัก exception ที่หลุดจาก Tk callback ไม่ให้โปรแกรมเงียบ/ค้าง"""
+        log.exception("Unhandled UI exception", exc_info=(exc, val, tb))
+        try:
+            messagebox.showerror(
+                t("dlg_error_title"),
+                tf("dlg_internal", msg=val),
+                parent=self,
+            )
+        except Exception:  # noqa: BLE001 — อย่าให้การรายงาน error ทำให้พังซ้ำ
+            pass
+
     # ------------------------------------------------ การทำงานหลัก
+
+    def _on_text_modified(self, _event=None) -> None:
+        """ตั้งธงให้ poll อัปเดตจำนวนตัวอักษรเฉพาะเมื่อข้อความเปลี่ยน"""
+        try:
+            if self.text_box.edit_modified():
+                self._text_dirty = True
+                self.text_box.edit_modified(False)
+        except tk.TclError:
+            pass
 
     def _current_text(self) -> str:
         return self.text_box.get("1.0", "end-1c").strip()
@@ -800,13 +1035,20 @@ class App(tk.Tk):
         ])
         return hashlib.sha1(raw.encode("utf-8")).hexdigest()
 
-    def _set_busy(self, busy: bool, message: str = "", kind: Optional[str] = None) -> None:
+    def _set_busy(
+        self,
+        busy: bool,
+        message: str = "",
+        kind: Optional[str] = None,
+        preserve_timer: bool = False,
+    ) -> None:
         self.busy = busy
         state = "disabled" if busy else "normal"
         self.preview_btn.config(state=state)
         self.export_btn.config(state=state)
         if busy:
-            self._busy_t0 = time.perf_counter()
+            if not preserve_timer or self._busy_t0 is None:
+                self._busy_t0 = time.perf_counter()
             self._phase_msg = message or t("status_working")
             self._set_status(self._phase_msg, kind or "busy")
             self.busy_progress.start(12)
@@ -818,6 +1060,8 @@ class App(tk.Tk):
 
     def _synthesize_async(self, on_done) -> None:
         """สังเคราะห์ในเธรดแยก แล้วส่งผลลัพธ์กลับเข้า UI thread"""
+        if self.busy:
+            return  # กันกดซ้ำระหว่างงานเดิมยังไม่จบ
         text = self._current_text()
         voice = self._selected_voice()
         if not voice:
@@ -841,20 +1085,24 @@ class App(tk.Tk):
                 self._save_export(audio, sr)
             return
 
+        self._job_id += 1
+        job_id = self._job_id
+
         def worker():
             try:
                 t0 = time.perf_counter()
                 audio, sr = self.engine.synthesize(
                     text, voice.key,
                     speaker_id=params[2], speed=params[3], pitch=params[4], volume=params[5],
-                    status_cb=lambda phase: self.ui_queue.put(("phase", phase)),
+                    status_cb=lambda phase: self.ui_queue.put(("phase", job_id, phase)),
                 )
                 elapsed = time.perf_counter() - t0
-                self.ui_queue.put(("done", fingerprint, audio, sr, elapsed))
+                self.ui_queue.put(("done", job_id, fingerprint, audio, sr, elapsed))
             except TtsError as exc:
-                self.ui_queue.put(("error", str(exc)))
+                self.ui_queue.put(("error", job_id, str(exc)))
             except Exception as exc:  # noqa: BLE001
-                self.ui_queue.put(("error", tf("dlg_unexpected", msg=exc)))
+                log.exception("สังเคราะห์เสียงล้มเหลวโดยไม่คาดคิด")
+                self.ui_queue.put(("error", job_id, tf("dlg_unexpected", msg=exc)))
 
         self._set_busy(True, t("status_preparing"))
         self._pending_on_done = on_done
@@ -898,21 +1146,40 @@ class App(tk.Tk):
                 msg = self.ui_queue.get_nowait()
                 kind = msg[0]
                 if kind == "phase":
-                    self._phase_msg = self._phase_message(msg[1])
+                    if msg[1] == self._job_id:
+                        self._phase_msg = self._phase_message(msg[2])
                 elif kind == "done":
-                    _kind, fingerprint, audio, sr, elapsed = msg
+                    _kind, job_id, fingerprint, audio, sr, elapsed = msg
+                    if job_id != self._job_id:
+                        continue  # ผลลัพธ์จากงานเก่า — ไม่ต้องนำมาแสดง
                     self._cache = (fingerprint, audio, sr, elapsed)
                     self.info_vars["result"].set(
                         tf("result_audio", d=f"{len(audio) / sr:.1f}", t=f"{elapsed:.1f}"))
                     self._set_busy(False, t("status_ready"))
-                    if self._pending_on_done == "play":
+                    action = self._pending_on_done
+                    self._pending_on_done = None
+                    if action == "play":
                         self._start_playback(audio, sr)
                     else:
                         self._save_export(audio, sr)
                 elif kind == "error":
-                    self._set_busy(False, tf("error_prefix", msg=msg[1]), kind="error")
+                    _kind, job_id, message = msg
+                    if job_id != self._job_id:
+                        continue
+                    self._pending_on_done = None
+                    self._set_busy(False, tf("error_prefix", msg=message), kind="error")
                     self.info_vars["result"].set(t("result_none"))
-                    messagebox.showerror(t("dlg_error_title"), msg[1])
+                    messagebox.showerror(t("dlg_error_title"), message)
+                elif kind == "export_done":
+                    _kind, path_str, size_mb = msg
+                    saved = Path(path_str)
+                    self.info_vars["result"].set(tf("result_saved", name=saved.name, size=f"{size_mb:.2f}"))
+                    self._set_busy(False, tf("status_saved", path=str(saved)), kind="ok")
+                    if messagebox.askyesno(t("dlg_export_ok_title"), tf("dlg_export_ok", path=str(saved))):
+                        self._open_folder(saved.parent)
+                elif kind == "export_error":
+                    self._set_busy(False, tf("error_prefix", msg=msg[1]), kind="error")
+                    messagebox.showerror(t("dlg_save_fail_title"), msg[1])
                 elif kind == "playdone":
                     if msg[1] == self._play_token and not self.busy:
                         self._set_status(t("status_ready"), "idle")
@@ -922,9 +1189,11 @@ class App(tk.Tk):
         if self.busy and self._busy_t0 is not None:
             elapsed = tf("seconds", v=f"{time.perf_counter() - self._busy_t0:.1f}")
             self._set_status(f"{self._phase_msg} ({elapsed})", "busy")
-        # นับตัวอักษรของข้อความ
-        n = len(self.text_box.get("1.0", "end-1c"))
-        self.info_vars["text"].set(tf("chars", n=f"{n:,}"))
+        # นับตัวอักษรเฉพาะเมื่อข้อความเปลี่ยน (ไม่ต้องอ่านทั้งกล่องทุก 150 ms)
+        if getattr(self, "_text_dirty", False):
+            n = len(self.text_box.get("1.0", "end-1c"))
+            self.info_vars["text"].set(tf("chars", n=f"{n:,}"))
+            self._text_dirty = False
         try:
             alive = self.winfo_exists()
         except tk.TclError:
@@ -944,24 +1213,22 @@ class App(tk.Tk):
         if not path:
             self._set_status(t("status_save_cancelled"), "idle")
             return
-        self.busy_progress.start(12)
-        self._set_status(tf("status_saving", name=os.path.basename(path)), "busy")
-        self.update_idletasks()
-        try:
-            saved = export_audio(path, audio, sample_rate)
-        except TtsError as exc:
-            self._set_busy(False, tf("error_prefix", msg=exc), kind="error")
-            messagebox.showerror(t("dlg_save_fail_title"), str(exc))
-            return
-        except OSError as exc:
-            self._set_busy(False, tf("error_prefix", msg=exc), kind="error")
-            messagebox.showerror(t("dlg_save_fail_title"), tf("dlg_save_fail_io", msg=exc))
-            return
-        size_mb = saved.stat().st_size / 1e6
-        self.info_vars["result"].set(tf("result_saved", name=saved.name, size=f"{size_mb:.2f}"))
-        self._set_busy(False, tf("status_saved", path=str(saved)), kind="ok")
-        if messagebox.askyesno(t("dlg_export_ok_title"), tf("dlg_export_ok", path=str(saved))):
-            self._open_folder(saved.parent)
+        self._set_busy(True, tf("status_saving", name=os.path.basename(path)))
+
+        def worker():
+            try:
+                saved = export_audio(path, audio, sample_rate)
+                size_mb = saved.stat().st_size / 1e6
+                self.ui_queue.put(("export_done", str(saved), size_mb))
+            except TtsError as exc:
+                self.ui_queue.put(("export_error", str(exc)))
+            except OSError as exc:
+                self.ui_queue.put(("export_error", tf("dlg_save_fail_io", msg=exc)))
+            except Exception as exc:  # noqa: BLE001
+                log.exception("ส่งออกไฟล์เสียงล้มเหลว")
+                self.ui_queue.put(("export_error", tf("dlg_unexpected", msg=exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
 
     # ------------------------------------------------ อื่นๆ
 
@@ -981,7 +1248,7 @@ class App(tk.Tk):
         )
         if not files:
             return
-        added, skipped = [], []
+        added, skipped, failed = [], [], []
         for f in files:
             src = Path(f)
             src_json = src.with_suffix(".onnx.json")
@@ -993,9 +1260,13 @@ class App(tk.Tk):
             if not src_json.exists():
                 skipped.append(tf("add_no_json", name=src.name, json=src_json.name))
                 continue
-            shutil.copy2(src, dest)
-            shutil.copy2(src_json, dest_json)
-            added.append(src.name)
+            try:
+                shutil.copy2(src, dest)
+                shutil.copy2(src_json, dest_json)
+                added.append(src.name)
+            except OSError as exc:
+                log.exception("คัดลอกโมเดล %s ไม่สำเร็จ", src.name)
+                failed.append(f"{src.name}: {exc}")
 
         summary = ""
         if added:
@@ -1003,19 +1274,39 @@ class App(tk.Tk):
             summary += tf("add_summary", n=len(added), list="\n".join(added))
         if skipped:
             summary += ("\n\n" if summary else "") + tf("add_skipped", n=len(skipped), list="\n".join(skipped))
+        if failed:
+            summary += ("\n\n" if summary else "") + tf("add_failed", n=len(failed), list="\n".join(failed))
         messagebox.showinfo(t("add_result_title"), summary or t("add_none"))
 
     @staticmethod
     def _open_folder(path) -> None:
-        os.makedirs(path, exist_ok=True)
         try:
-            os.startfile(path)  # Windows
-        except AttributeError:
-            os.system(f'xdg-open "{path}" &')  # Linux/macOS
+            os.makedirs(path, exist_ok=True)
+        except OSError as exc:
+            log.warning("สร้าง/เปิดโฟลเดอร์ %s ไม่ได้: %s", path, exc)
+        try:
+            if sys.platform == "win32":
+                os.startfile(path)  # Windows
+            elif sys.platform == "darwin":
+                os.system(f'open "{path}"')
+            else:
+                os.system(f'xdg-open "{path}" &')
+        except OSError as exc:
+            log.warning("เปิดโฟลเดอร์ %s ไม่ได้: %s", path, exc)
 
-    @staticmethod
-    def _about() -> None:
-        messagebox.showinfo(t("dlg_about_title"), t("dlg_about"))
+    def _about(self) -> None:
+        messagebox.showinfo(
+            t("dlg_about_title"),
+            tf(
+                "dlg_about",
+                version=__version__,
+                mode=t(f"mode_{paths.APP_MODE}"),
+                data=str(paths.APP_DATA_DIR),
+                models=str(MODELS_DIR),
+                bundled=str(paths.BUNDLED_MODELS_DIR),
+                log=str(paths.LOG_DIR),
+            ),
+        )
 
 
 def _run_smoke_check() -> int:
@@ -1026,12 +1317,19 @@ def _run_smoke_check() -> int:
     """
     import json
 
-    result: dict = {"ok": False, "voices": 0, "synthesized_sec": None, "errors": []}
+    result: dict = {
+        "ok": False,
+        "version": __version__,
+        "mode": paths.APP_MODE,
+        "voices": 0,
+        "synthesized_sec": None,
+        "errors": [],
+    }
     try:
         engine = PiperTTS()
         result["voices"] = len(engine.voices())
         if not engine.voices():
-            result["errors"].append("no voice models found in models/")
+            result["errors"].append("no voice models found")
         else:
             voice = engine.voices()[0]
             text = "ทดสอบ" if voice.language == "th_TH" else "Hello test"
@@ -1039,25 +1337,49 @@ def _run_smoke_check() -> int:
             result["synthesized_sec"] = round(len(audio) / sr, 2)
         result["ok"] = bool(engine.voices()) and bool(result["synthesized_sec"])
     except Exception as exc:  # noqa: BLE001 — รวบรวม error เพื่อรายงานในไฟล์ผล
+        log.exception("smoke check ล้มเหลว")
         result["errors"].append(str(exc))
-    try:
-        (paths.BASE_DIR / "smoke_result.json").write_text(
-            json.dumps(result, indent=1, ensure_ascii=False), encoding="utf-8")
-    except OSError:
-        pass
-    print(json.dumps(result, ensure_ascii=False))
+    payload = json.dumps(result, indent=1, ensure_ascii=False)
+    for target in (paths.BASE_DIR / "smoke_result.json", paths.APP_DATA_DIR / "smoke_result.json"):
+        try:
+            target.write_text(payload, encoding="utf-8")
+            break
+        except OSError:
+            continue
+    if sys.stdout is not None:
+        print(payload)
     return 0 if result["ok"] else 1
 
 
 def main() -> None:
-    paths.ensure_dirs()
     parser = argparse.ArgumentParser(description="voice-toner — Offline TTS")
     parser.add_argument("--smoke", action="store_true",
                         help="รันการทดสอบเทคนิคแบบไม่เปิดหน้าต่าง (สำหรับตรวจ .exe)")
     args = parser.parse_args()
+
+    logging_config.setup_logging()
+    try:
+        paths.ensure_dirs()
+    except OSError as exc:
+        log.exception("เตรียมโฟลเดอร์ข้อมูลไม่สำเร็จ")
+        if not args.smoke:
+            try:
+                messagebox.showerror(
+                    t("dlg_error_title"),
+                    tf("dlg_data_dir_error", path=str(paths.APP_DATA_DIR), msg=exc),
+                )
+            except Exception:  # noqa: BLE001
+                pass
+        raise SystemExit(1) from exc
+
+    logging_config.log_startup(__version__)
     if args.smoke:
         raise SystemExit(_run_smoke_check())
-    App().mainloop()
+    try:
+        App().mainloop()
+    except Exception:  # noqa: BLE001 — บันทึก stack trace ก่อนจบ
+        log.exception("โปรแกรมหยุดทำงานผิดปกติ")
+        raise
 
 
 if __name__ == "__main__":

@@ -8,7 +8,7 @@
   <Product Id="*"
            Name="voice-toner"
            Language="1033"
-           Version="1.0.0"
+           Version="$(var.Version)"
            Manufacturer="voice-toner project"
            UpgradeCode="e1ada8a5-44bf-4e9f-852d-63231a3d3ea8">
     <Package InstallerVersion="200" Compressed="yes" InstallScope="perMachine"

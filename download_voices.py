@@ -15,21 +15,34 @@
 
   # ดาวน์โหลดทุกเสียงของภาษา
   python download_voices.py --lang zh_CN
+
+  # ตรวจสอบขนาด/MD5 ของโมเดลที่ติดตั้งแล้ว
+  python download_voices.py --verify
 """
 
 from __future__ import annotations
 
 import argparse
 import sys
-from pathlib import Path
 
+import paths
 import voice_catalog
 
-MODELS_DIR = Path(__file__).resolve().parent / "models"
+MODELS_DIR = paths.MODELS_DIR
 
 
 def format_size(mb: float) -> str:
     return f"{mb:.0f} MB" if mb >= 10 else f"{mb:.1f} MB"
+
+
+def _configure_stdio() -> None:
+    """ทำให้ print ภาษาไทย/สัญลักษณ์ ✓ ✗ ไม่พังบนคอนโซลที่ใช้ codepage เก่า"""
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (AttributeError, OSError, ValueError):
+                pass
 
 
 def cmd_list(args: argparse.Namespace) -> int:
@@ -50,9 +63,9 @@ def cmd_list(args: argparse.Namespace) -> int:
             size = format_size(voice_catalog.onnx_size_mb(entry))
             speakers = entry.get("num_speakers", 1)
             speaker_note = f", {speakers} ผู้พูด" if speakers > 1 else ""
-            gender = voice_catalog.gender_for(key, MODELS_DIR)
+            gender = voice_catalog.gender_for(key, paths.MODEL_DIRS)
             gender_note = voice_catalog.GENDER_LABELS[gender] if gender else "ไม่ระบุเพศ"
-            installed = " [มีแล้ว]" if voice_catalog.is_downloaded(key, MODELS_DIR) else ""
+            installed = " [มีแล้ว]" if voice_catalog.is_downloaded(key, paths.MODEL_DIRS) else ""
             print(f"  {key:<36} {size:>9}  ({gender_note}{speaker_note}){installed}")
     return 0
 
@@ -65,7 +78,7 @@ def cmd_download(keys: list[str]) -> int:
             print(f"✗ ไม่พบ '{key}' ในแคตตาล็อก (ตรวจชื่อด้วย --list)", file=sys.stderr)
             failures.append(key)
             continue
-        if voice_catalog.is_downloaded(key, MODELS_DIR):
+        if voice_catalog.is_downloaded(key, paths.MODEL_DIRS):
             print(f"• {key}: มีอยู่แล้ว ข้าม")
             continue
         size = voice_catalog.onnx_size_mb(catalog[key])
@@ -81,6 +94,36 @@ def cmd_download(keys: list[str]) -> int:
         print(f"\nล้มเหลว {len(failures)} รายการ: {', '.join(failures)}", file=sys.stderr)
         return 1
     return 0
+
+
+def cmd_verify(keys: list[str] | None = None) -> int:
+    """ตรวจขนาด/md5 ของโมเดลที่ติดตั้งแล้วเทียบกับแคตตาล็อก"""
+    catalog = voice_catalog.fetch_catalog()
+    if keys:
+        targets = list(keys)
+    else:
+        targets = [k for k in catalog if voice_catalog.is_downloaded(k, paths.MODEL_DIRS)]
+    if not targets:
+        print("ไม่พบโมเดลที่ติดตั้งให้ตรวจสอบ", file=sys.stderr)
+        return 1
+
+    failures = 0
+    for key in targets:
+        if key not in catalog:
+            print(f"✗ {key}: ไม่พบในแคตตาล็อก", file=sys.stderr)
+            failures += 1
+            continue
+        if not voice_catalog.is_downloaded(key, paths.MODEL_DIRS):
+            print(f"✗ {key}: ยังไม่ได้ติดตั้ง", file=sys.stderr)
+            failures += 1
+            continue
+        ok, detail = voice_catalog.verify_voice(key, catalog, paths.MODEL_DIRS)
+        print(("✓ " if ok else "✗ ") + key + ("" if ok else f": {detail}"))
+        if not ok:
+            failures += 1
+
+    print(f"\nตรวจสอบ {len(targets)} รายการ — ผ่าน {len(targets) - failures}, ไม่ผ่าน {failures}")
+    return 0 if failures == 0 else 1
 
 
 def make_progress():
@@ -102,6 +145,7 @@ def make_progress():
 
 
 def main(argv: list[str] | None = None) -> int:
+    _configure_stdio()
     parser = argparse.ArgumentParser(
         description="ดาวน์โหลดโมเดลเสียง Piper สำหรับ voice-toner",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -112,7 +156,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--lang", nargs="*", help="จำกัดเฉพาะภาษา (ใช้กับ --list หรือดาวน์โหลดทั้งภาษา)")
     parser.add_argument("--starter", action="store_true",
                         help="ติดตั้งแพ็กเสียงพื้นฐาน (ไทย-หญิง + อังกฤษ ชาย-หญิง)")
+    parser.add_argument("--verify", action="store_true",
+                        help="ตรวจขนาด/md5 ของโมเดลที่ติดตั้ง (ไม่ระบุชื่อ = ตรวจทั้งหมด)")
     args = parser.parse_args(argv)
+
+    if args.verify:
+        return cmd_verify(args.keys or None)
 
     if args.starter:
         missing = voice_catalog.starter_missing(MODELS_DIR)

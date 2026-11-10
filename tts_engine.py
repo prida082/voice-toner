@@ -15,16 +15,20 @@
 from __future__ import annotations
 
 import json
+import logging
+import os
 import wave
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, Iterable, Optional
 
 import numpy as np
 
-from paths import MODELS_DIR, OUTPUT_DIR, SETTINGS_PATH
+from paths import MODEL_DIRS, MODELS_DIR, OUTPUT_DIR, SETTINGS_PATH
 
 import voice_catalog
+
+log = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------- ค่าคงที่
 
@@ -66,23 +70,32 @@ def load_settings() -> dict:
                     data[key] = value
             elif isinstance(value, (int, float)):
                 data[key] = _clamp(float(value), bounds[key])
-    except (OSError, json.JSONDecodeError, ValueError):
-        pass
+    except FileNotFoundError:
+        pass  # เปิดครั้งแรกยังไม่มีไฟล์ — ใช้ค่าเริ่มต้นตามปกติ
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        log.warning("Cannot load settings from %s: %s", SETTINGS_PATH, exc)
     return data
 
 
 def save_settings(speed: float, pitch: float, volume: float, lang: str = "th") -> None:
-    """บันทึกค่าตั้งลง settings.json (บันทึกไม่ได้ก็ข้าม ไม่กระทบการใช้งาน)"""
+    """บันทึกค่าตั้งลง settings.json แบบ atomic (เขียน temp แล้ว replace)"""
+    tmp = SETTINGS_PATH.with_name(SETTINGS_PATH.name + ".tmp")
     try:
-        with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
+        SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump({
                 "speed": round(float(speed), 3),
                 "pitch": round(float(pitch), 3),
                 "volume": round(float(volume), 3),
                 "lang": lang if lang in ("th", "en") else "th",
             }, f, indent=1)
-    except (OSError, ValueError):
-        pass
+        os.replace(tmp, SETTINGS_PATH)
+    except (OSError, ValueError) as exc:
+        log.warning("Cannot save settings to %s: %s", SETTINGS_PATH, exc)
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 class TtsError(RuntimeError):
@@ -148,50 +161,67 @@ def _parse_key(key: str) -> tuple[str, Optional[str]]:
     return key, None
 
 
-def scan_models(models_dir: Path = MODELS_DIR) -> list[VoiceInfo]:
-    """สแกนโฟลเดอร์ models/ หาไฟล์ .onnx พร้อม config คู่กัน"""
+def _resolve_model_dirs(models_dirs: Iterable[Path] | Path | str) -> tuple[Path, ...]:
+    if isinstance(models_dirs, (str, os.PathLike)):
+        return (Path(models_dirs),)
+    return tuple(Path(d) for d in models_dirs)
+
+
+def scan_models(models_dirs: Iterable[Path] | Path | str = MODEL_DIRS) -> list[VoiceInfo]:
+    """สแกนโฟลเดอร์โมเดล (หลายโฟลเดอร์ได้) หาไฟล์ .onnx พร้อม config คู่กัน
+
+    ถ้าชื่อเสียงซ้ำกันระหว่างโฟลเดอร์ โฟลเดอร์ที่มาก่อนจะชนะ — จึงวาง
+    โฟลเดอร์ข้อมูลผู้ใช้ไว้ก่อนโฟลเดอร์ models/ ที่มากับโปรแกรม
+    """
     voices: list[VoiceInfo] = []
-    for onnx_path in sorted(Path(models_dir).glob("*.onnx")):
-        config_path = onnx_path.with_suffix(".onnx.json")
-        if not config_path.exists():
-            continue  # ต้องมี config คู่กันเสมอ
-        try:
-            with open(config_path, encoding="utf-8") as f:
-                cfg = json.load(f)
-        except (OSError, json.JSONDecodeError):
-            continue
+    seen: set[str] = set()
+    for models_dir in _resolve_model_dirs(models_dirs):
+        for onnx_path in sorted(Path(models_dir).glob("*.onnx")):
+            if onnx_path.stem in seen:
+                continue
+            config_path = onnx_path.with_suffix(".onnx.json")
+            if not config_path.exists():
+                log.warning("ข้ามโมเดล %s: ไม่พบไฟล์ config %s", onnx_path.name, config_path.name)
+                continue  # ต้องมี config คู่กันเสมอ
+            try:
+                with open(config_path, encoding="utf-8") as f:
+                    cfg = json.load(f)
+            except (OSError, json.JSONDecodeError) as exc:
+                log.warning("ข้ามโมเดล %s: อ่าน config ไม่ได้ (%s)", onnx_path.name, exc)
+                continue
 
-        lang = (cfg.get("language") or {}).get("code") or "unknown"
-        # ชื่อเสียง = ชื่อไฟล์ตัดภาษานำหน้าและคุณภาพท้ายออก
-        # เช่น th_TH-tsync2-medium → tsync2, ja_JP-hi_fi_captain-medium → hi_fi_captain
-        base_name = onnx_path.stem
-        if base_name.startswith(lang + "-"):
-            base_name = base_name[len(lang) + 1 :]
-        name, quality = _parse_key(base_name)
-        num_speakers = int(cfg.get("num_speakers") or 1)
-        speaker_map = cfg.get("speaker_id_map") or {}
-        if speaker_map and num_speakers > 1:
-            speaker_names = [speaker_map[str(i)] for i in range(num_speakers) if str(i) in speaker_map]
-            if len(speaker_names) != num_speakers:
-                speaker_names = list(speaker_map.values())
-        else:
-            num_speakers = max(1, num_speakers)
-            speaker_names = []
+            lang = (cfg.get("language") or {}).get("code") or "unknown"
+            # ชื่อเสียง = ชื่อไฟล์ตัดภาษานำหน้าและคุณภาพท้ายออก
+            # เช่น th_TH-tsync2-medium → tsync2, ja_JP-hi_fi_captain-medium → hi_fi_captain
+            base_name = onnx_path.stem
+            if base_name.startswith(lang + "-"):
+                base_name = base_name[len(lang) + 1 :]
+            name, quality = _parse_key(base_name)
+            num_speakers = int(cfg.get("num_speakers") or 1)
+            speaker_map = cfg.get("speaker_id_map") or {}
+            if speaker_map and num_speakers > 1:
+                speaker_names = [speaker_map[str(i)] for i in range(num_speakers) if str(i) in speaker_map]
+                if len(speaker_names) != num_speakers:
+                    speaker_names = list(speaker_map.values())
+            else:
+                num_speakers = max(1, num_speakers)
+                speaker_names = []
 
-        voices.append(
-            VoiceInfo(
-                key=onnx_path.stem,
-                path=onnx_path,
-                config_path=config_path,
-                language=lang,
-                name=name,
-                quality=quality if quality in QUALITIES else None,
-                num_speakers=num_speakers,
-                speaker_names=speaker_names,
-                sample_rate=int((cfg.get("audio") or {}).get("sample_rate") or 22050),
-                gender=voice_catalog.gender_for(onnx_path.stem, models_dir),
+            seen.add(onnx_path.stem)
+            voices.append(
+                VoiceInfo(
+                    key=onnx_path.stem,
+                    path=onnx_path,
+                    config_path=config_path,
+                    language=lang,
+                    name=name,
+                    quality=quality if quality in QUALITIES else None,
+                    num_speakers=num_speakers,
+                    speaker_names=speaker_names,
+                    sample_rate=int((cfg.get("audio") or {}).get("sample_rate") or 22050),
+                    gender=voice_catalog.gender_for(onnx_path.stem),
+                )
             )
-        )
     return sorted(voices, key=lambda v: (v.language, v.key))
 
 
@@ -271,8 +301,9 @@ def _clamp(value: float, bounds: tuple[float, float]) -> float:
 class PiperTTS:
     """เอนจิน TTS: โหลดโมเดล, สังเคราะห์เสียง, บันทึกไฟล์"""
 
-    def __init__(self, models_dir: Path = MODELS_DIR):
-        self.models_dir = Path(models_dir)
+    def __init__(self, models_dirs: Iterable[Path] | Path | str = MODEL_DIRS):
+        self.models_dirs = _resolve_model_dirs(models_dirs)
+        self.models_dir = self.models_dirs[0] if self.models_dirs else MODELS_DIR
         self._voices: dict[str, VoiceInfo] = {}
         self._loaded: dict[str, object] = {}  # voice_key → PiperVoice (โหลดครั้งเดียว)
         self.rescan()
@@ -280,8 +311,13 @@ class PiperTTS:
     # ------------------------------------------------ รายชื่อเสียง
 
     def rescan(self) -> None:
-        """สแกนโฟลเดอร์ models/ ใหม่ (เรียกหลังดาวน์โหลดเสียงเพิ่ม)"""
-        self._voices = {v.key: v for v in scan_models(self.models_dir)}
+        """สแกนโฟลเดอร์โมเดลใหม่ (เรียกหลังดาวน์โหลดเสียงเพิ่ม)"""
+        self._voices = {v.key: v for v in scan_models(self.models_dirs)}
+        log.info(
+            "พบโมเดลเสียง %d รายการ จาก %s",
+            len(self._voices),
+            ", ".join(str(d) for d in self.models_dirs),
+        )
 
     def voices(self) -> list[VoiceInfo]:
         return sorted(self._voices.values(), key=lambda v: (v.language, v.key))
@@ -306,9 +342,11 @@ class PiperTTS:
         from piper import PiperVoice  # นำเข้าตอนใช้จริง เพื่อให้ GUI เปิดได้แม้ยังไม่ติดตั้ง piper
 
         info = self.get(voice_key)
+        log.info("กำลังโหลดโมเดล %s (%s)", voice_key, info.path)
         try:
             voice = PiperVoice.load(info.path, config_path=info.config_path)
         except Exception as exc:  # onnxruntime โยน error หลายชนิด
+            log.exception("โหลดโมเดล %s ไม่สำเร็จ", voice_key)
             raise TtsError(f"โหลดโมเดล {voice_key} ไม่สำเร็จ: {exc}") from exc
         self._loaded[voice_key] = voice
         return voice
@@ -341,6 +379,10 @@ class PiperTTS:
             status_cb("load")
         voice = self._load(voice_key)
         self.get(voice_key)  # validate
+        log.info(
+            "สังเคราะห์เสียง %d ตัวอักษร ด้วย %s (speed=%.2f pitch=%.2f volume=%.2f)",
+            len(text), voice_key, speed, pitch, volume,
+        )
 
         from piper import SynthesisConfig
 
@@ -354,9 +396,11 @@ class PiperTTS:
         try:
             chunks = [chunk.audio_int16_array for chunk in voice.synthesize(text, syn_config=syn_cfg)]
         except Exception as exc:
+            log.exception("สังเคราะห์เสียงล้มเหลว (voice=%s)", voice_key)
             raise TtsError(_friendly_error(exc)) from exc
 
         if not chunks:
+            log.warning("โมเดล %s ไม่คืนเสียง (ข้อความอาจสั้นเกินไป)", voice_key)
             raise TtsError("ไม่ได้เสียงจากโมเดล (ข้อความสั้นเกินไปหรือโมเดลมีปัญหา)")
 
         audio = np.concatenate(chunks)
@@ -381,6 +425,7 @@ def write_wav(path: Path, audio: np.ndarray, sample_rate: int) -> Path:
         wf.setsampwidth(2)  # 16-bit
         wf.setframerate(sample_rate)
         wf.writeframes(audio.astype(np.int16).tobytes())
+    log.info("บันทึก WAV %s (%.1f วินาที)", path, len(audio) / max(1, sample_rate))
     return path
 
 
@@ -394,7 +439,9 @@ def encode_mp3(audio: np.ndarray, sample_rate: int, bitrate_kbps: int = MP3_BITR
     encoder.set_channels(1)
     encoder.set_quality(2)  # 2 = คุณภาพสูงสุด
     pcm = audio.astype(np.int16).tobytes()
-    return encoder.encode(pcm) + encoder.flush()
+    data = encoder.encode(pcm) + encoder.flush()
+    log.info("เข้ารหัส MP3 %d kbps (%.1f วินาที)", bitrate_kbps, len(audio) / max(1, sample_rate))
+    return data
 
 
 def export_audio(path: Path, audio: np.ndarray, sample_rate: int) -> Path:
@@ -404,6 +451,7 @@ def export_audio(path: Path, audio: np.ndarray, sample_rate: int) -> Path:
         data = encode_mp3(audio, sample_rate)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
+        log.info("บันทึก MP3 %s", path)
         return path
     if path.suffix.lower() != ".wav":
         raise TtsError(f"รองรับเฉพาะ .wav และ .mp3 (ได้รับ '{path.suffix}')")

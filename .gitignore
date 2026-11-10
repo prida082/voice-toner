@@ -17,9 +17,18 @@ smoke_result.json
 build-tools/
 
 # ------------------------------------------------ ค่าตั้งและข้อมูลที่โปรแกรมสร้างเอง
-settings.json      # ค่าปรับแต่งเสียงของผู้ใช้
-cache/             # แคชแคตตาล็อกเสียง
-output/*           # ไฟล์เสียงที่ export
+# ค่าปรับแต่งเสียงของผู้ใช้ + ไฟล์ชั่วคราวตอนบันทึกแบบ atomic
+settings.json
+settings.json.tmp
+# log ของโปรแกรม (หมุนไฟล์อัตโนมัติ)
+logs/
+*.log
+# marker ของ build แบบพกพา (สร้างตอน zip)
+portable.flag
+# แคชแคตตาล็อกเสียง
+cache/
+# ไฟล์เสียงที่ export
+output/*
 !output/.gitkeep
 
 # โมเดลเสียง (ดาวน์โหลดด้วย download_voices.py หรือแพ็กเสียงพื้นฐาน)

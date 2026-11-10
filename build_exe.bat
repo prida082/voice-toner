@@ -19,8 +19,13 @@ if errorlevel 1 (
     exit /b 1
 )
 
-echo [2/2] Copying voice models + smoke test (headless, no GUI) ...
-".venv\Scripts\python.exe" -c "import shutil; shutil.copytree('models', 'dist/voice-toner/models', dirs_exist_ok=True)"
+echo [2/2] Copying voice models + cache, then running smoke test ...
+".venv\Scripts\python.exe" -c "import shutil, pathlib; shutil.copytree('models', 'dist/voice-toner/models', dirs_exist_ok=True); src=pathlib.Path('cache/voices.json'); dst=pathlib.Path('dist/voice-toner/cache/voices.json'); dst.parent.mkdir(parents=True, exist_ok=True); shutil.copy2(src, dst) if src.exists() else None"
+if errorlevel 1 (
+    echo [ERROR] Copying models/cache failed.
+    pause
+    exit /b 1
+)
 "dist\voice-toner\voice-toner.exe" --smoke
 if errorlevel 1 (
     echo [ERROR] Smoke test failed - see dist\voice-toner\smoke_result.json
@@ -28,6 +33,7 @@ if errorlevel 1 (
     exit /b 1
 )
 del "dist\voice-toner\smoke_result.json" >nul 2>&1
+if exist "dist\voice-toner\portable.flag" del "dist\voice-toner\portable.flag" >nul 2>&1
 
 echo.
 echo Done: dist\voice-toner\voice-toner.exe

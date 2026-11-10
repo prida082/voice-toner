@@ -11,15 +11,20 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import tempfile
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, Iterable, Optional
 
-from paths import CACHE_DIR
+import paths
+
+log = logging.getLogger(__name__)
+
+CACHE_DIR = paths.CACHE_DIR
 
 # ---------------------------------------------------------------- ค่าคงที่
 
@@ -112,16 +117,44 @@ class CatalogError(RuntimeError):
     """โหลดแคตตาล็อกเสียงไม่สำเร็จ (เช่น ออฟไลน์และไม่มีแคช)"""
 
 
+class DownloadCancelled(CatalogError):
+    """ผู้ใช้ยกเลิกการดาวน์โหลด"""
+
+
+def _model_dirs(models_dirs: Iterable[Path] | Path | str | None = None) -> tuple[Path, ...]:
+    """แปลงพารามิเตอร์โฟลเดอร์ (เดี่ยว/หลายอัน/None) เป็น tuple ของ Path"""
+    if models_dirs is None:
+        return tuple(paths.MODEL_DIRS)
+    if isinstance(models_dirs, (str, os.PathLike)):
+        return (Path(models_dirs),)
+    return tuple(Path(d) for d in models_dirs)
+
+
+def find_model_file(
+    key: str,
+    suffix: str,
+    models_dirs: Iterable[Path] | Path | str | None = None,
+) -> Optional[Path]:
+    """หาไฟล์โมเดล (เช่น .onnx / .onnx.json) จากทุกโฟลเดอร์ที่ค้นได้"""
+    for directory in _model_dirs(models_dirs):
+        candidate = Path(directory) / f"{key}{suffix}"
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def _read_cache() -> Optional[dict]:
     if not CACHE_FILE.exists():
         return None
     try:
         age_ok = (time.time() - CACHE_FILE.stat().st_mtime) < CACHE_MAX_AGE_SEC
         if not age_ok:
+            log.info("แคชแคตตาล็อกหมดอายุ (เกิน %d วัน)", CACHE_MAX_AGE_SEC // 86400)
             return None
         with open(CACHE_FILE, encoding="utf-8") as f:
             return json.load(f)
-    except (OSError, json.JSONDecodeError):
+    except (OSError, json.JSONDecodeError) as exc:
+        log.warning("อ่านแคชแคตตาล็อกไม่ได้: %s", exc)
         return None
 
 
@@ -132,8 +165,9 @@ def _write_cache(catalog: dict) -> None:
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(catalog, f, ensure_ascii=False)
         tmp.replace(CACHE_FILE)
-    except OSError:
-        pass  # แคชสำเร็จหรือไม่สำเร็จก็ไม่กระทบการใช้งานหลัก
+        log.info("บันทึกแคชแคตตาล็อก: %s", CACHE_FILE)
+    except OSError as exc:
+        log.warning("เขียนแคชแคตตาล็อกไม่ได้: %s", exc)  # ไม่กระทบการใช้งานหลัก
 
 
 def fetch_catalog(force_refresh: bool = False) -> dict:
@@ -144,11 +178,13 @@ def fetch_catalog(force_refresh: bool = False) -> dict:
     if not force_refresh:
         cached = _read_cache()
         if cached:
+            log.info("ใช้แคตตาล็อกจากแคช (%d เสียง)", len(cached))
             return cached
 
     try:
         with urllib.request.urlopen(CATALOG_URL, timeout=30) as resp:
             catalog = json.loads(resp.read().decode("utf-8"))
+        log.info("ดึงแคตตาล็อกจากอินเทอร์เน็ตสำเร็จ (%d เสียง)", len(catalog))
         _write_cache(catalog)
         return catalog
     except (urllib.error.URLError, OSError, json.JSONDecodeError) as exc:
@@ -156,9 +192,12 @@ def fetch_catalog(force_refresh: bool = False) -> dict:
         if CACHE_FILE.exists():
             try:
                 with open(CACHE_FILE, encoding="utf-8") as f:
-                    return json.load(f)
+                    cached = json.load(f)
+                log.warning("ออฟไลน์ — ใช้แคชแคตตาล็อกเก่า (%d เสียง)", len(cached))
+                return cached
             except (OSError, json.JSONDecodeError):
                 pass
+        log.warning("ดึงแคตตาล็อกเสียงไม่ได้: %s", exc)
         raise CatalogError(f"ไม่สามารถดึงแคตตาล็อกเสียงได้: {exc}") from exc
 
 
@@ -205,20 +244,41 @@ def onnx_size_mb(entry: dict) -> float:
     return 0.0
 
 
-def is_downloaded(key: str, models_dir: Path) -> bool:
-    return (models_dir / f"{key}.onnx").exists() and (models_dir / f"{key}.onnx.json").exists()
+def is_downloaded(key: str, models_dirs: Iterable[Path] | Path | str | None = None) -> bool:
+    """มีไฟล์ .onnx + .onnx.json ครบหรือยัง (ค้นทุกโฟลเดอร์โมเดล)"""
+    return bool(
+        find_model_file(key, ".onnx", models_dirs)
+        and find_model_file(key, ".onnx.json", models_dirs)
+    )
+
+
+def is_user_downloaded(key: str) -> bool:
+    """โมเดลนี้อยู่ในโฟลเดอร์ที่ผู้ใช้เขียนได้ (ดาวน์โหลด/เพิ่มเอง) หรือไม่"""
+    return is_downloaded(key, paths.MODELS_DIR)
+
+
+def is_bundled(key: str) -> bool:
+    """โมเดลนี้มากับตัวโปรแกรม (models/ ข้าง .exe) และไม่ได้ถูกเขียนทับโดยผู้ใช้"""
+    return is_downloaded(key, paths.BUNDLED_MODELS_DIR) and not is_user_downloaded(key)
+
+
+def _raise_if_cancelled(cancel_event: Optional[object]) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise DownloadCancelled("ดาวน์โหลดถูกยกเลิกโดยผู้ใช้")
 
 
 def download_voice(
     key: str,
-    models_dir: Path,
+    models_dir: Path | None = None,
     catalog: Optional[dict] = None,
     progress_cb: Optional[Callable[[str, int, int], None]] = None,
+    cancel_event: Optional[object] = None,
 ) -> Path:
-    """ดาวน์โหลดโมเดลเสียง 1 ตัว (.onnx + .onnx.json) ไปยัง models/
+    """ดาวน์โหลดโมเดลเสียง 1 ตัว (.onnx + .onnx.json) ไปยังโฟลเดอร์ที่เขียนได้
 
     progress_cb(stage, done_bytes, total_bytes) ถูกเรียกระหว่างดาวน์โหลด
     ตรวจ md5 หลังดาวน์โหลดทุกไฟล์ แล้วค่อยย้ายมาที่ models/ (atomic-ish)
+    cancel_event (threading.Event) ใช้ยกเลิกกลางคันได้
     """
     if catalog is None:
         catalog = fetch_catalog()
@@ -226,10 +286,12 @@ def download_voice(
         raise CatalogError(f"ไม่พบเสียง '{key}' ในแคตตาล็อก")
 
     entry = catalog[key]
-    models_dir = Path(models_dir)
+    models_dir = Path(models_dir) if models_dir is not None else paths.MODELS_DIR
+    _raise_if_cancelled(cancel_event)
     models_dir.mkdir(parents=True, exist_ok=True)
 
     for rel_path in voice_file_paths(entry):
+        _raise_if_cancelled(cancel_event)
         meta = entry["files"][rel_path]
         url = BASE_URL + rel_path
         dest = models_dir / Path(rel_path).name
@@ -247,6 +309,7 @@ def download_voice(
             with urllib.request.urlopen(url, timeout=120) as resp, open(tmp, "wb") as out:
                 done = 0
                 while True:
+                    _raise_if_cancelled(cancel_event)
                     chunk = resp.read(DOWNLOAD_CHUNK)
                     if not chunk:
                         break
@@ -259,11 +322,86 @@ def download_voice(
             if expected and md5.hexdigest() != expected:
                 raise CatalogError(f"ไฟล์เสียหาย (md5 ไม่ตรง): {rel_path}")
             tmp.replace(dest)
+            log.info("ดาวน์โหลด %s → %s", key, dest)
         finally:
             if tmp.exists():
                 tmp.unlink(missing_ok=True)
 
     return models_dir / f"{key}.onnx"
+
+
+def delete_voice(key: str, models_dir: Path | None = None) -> tuple[list[str], list[str]]:
+    """ลบไฟล์โมเดลเฉพาะในโฟลเดอร์ที่ผู้ใช้เขียนได้ (ไม่แตะโมเดลที่มากับโปรแกรม)
+
+    คืน (รายชื่อไฟล์ที่ลบสำเร็จ, รายการที่ล้มเหลว)
+    """
+    directory = Path(models_dir) if models_dir is not None else paths.MODELS_DIR
+    removed: list[str] = []
+    failed: list[str] = []
+    for suffix in (".onnx", ".onnx.json"):
+        path = directory / f"{key}{suffix}"
+        try:
+            if path.exists():
+                path.unlink()
+                removed.append(path.name)
+        except OSError as exc:
+            failed.append(f"{path.name}: {exc}")
+    return removed, failed
+
+
+def _file_md5(path: Path) -> str:
+    digest = hashlib.md5()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(DOWNLOAD_CHUNK)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def verify_voice(
+    key: str,
+    catalog: Optional[dict] = None,
+    models_dirs: Iterable[Path] | Path | str | None = None,
+) -> tuple[bool, str]:
+    """ตรวจไฟล์โมเดลกับขนาด/md5 ในแคตตาล็อก
+
+    คืน (ผ่านหรือไม่, รายละเอียด) — ถ้าไม่มีแคตตาล็อกจะตรวจแค่ว่าไฟล์ครบ
+    """
+    problems: list[str] = []
+    for suffix in (".onnx", ".onnx.json"):
+        if find_model_file(key, suffix, models_dirs) is None:
+            problems.append(f"missing {key}{suffix}")
+    if problems:
+        return False, "; ".join(problems)
+    if catalog is None or key not in catalog:
+        return True, "OK"
+
+    for rel_path, meta in catalog[key].get("files", {}).items():
+        if rel_path.endswith(".onnx"):
+            suffix = ".onnx"
+        elif rel_path.endswith(".onnx.json"):
+            suffix = ".onnx.json"
+        else:
+            continue
+        path = find_model_file(key, suffix, models_dirs)
+        if path is None:  # ถูกตรวจเจอว่า missing ไปแล้วด้านบน
+            continue
+        expected_size = meta.get("size_bytes")
+        actual_size = path.stat().st_size
+        if expected_size and actual_size != expected_size:
+            problems.append(f"size {path.name}: {actual_size} != {expected_size}")
+            continue  # ขนาดผิดก็ไม่ต้องเสียเวลา hash
+        expected_md5 = meta.get("md5_digest")
+        if expected_md5 and _file_md5(path) != expected_md5:
+            problems.append(f"md5 {path.name}")
+
+    if problems:
+        log.warning("ตรวจสอบ %s ไม่ผ่าน: %s", key, "; ".join(problems))
+        return False, "; ".join(problems)
+    log.info("ตรวจสอบ %s ผ่าน", key)
+    return True, "OK"
 
 
 # ---------------------------------------------------------------- เพศของเสียง
@@ -272,9 +410,7 @@ def download_voice(
 _user_genders_cache: dict = {}  # path → (mtime, genders) กันอ่านไฟล์ซ้ำในลูปแสดงผล
 
 
-def load_user_genders(models_dir: Path) -> dict:
-    """อ่าน models/voices.json ที่ผู้ใช้แก้เอง รูปแบบ: {"genders": {"<key>": "male|female"}}"""
-    path = Path(models_dir) / "voices.json"
+def _read_genders_file(path: Path) -> dict:
     if not path.exists():
         return {}
     try:
@@ -288,13 +424,28 @@ def load_user_genders(models_dir: Path) -> dict:
         result = genders if isinstance(genders, dict) else {}
         _user_genders_cache[str(path)] = (mtime, result)
         return result
-    except (OSError, json.JSONDecodeError):
+    except (OSError, json.JSONDecodeError) as exc:
+        log.warning("อ่านไฟล์เพศเสียง %s ไม่ได้: %s", path, exc)
         return {}
 
 
-def gender_for(voice_key: str, models_dir: Path) -> Optional[str]:
+def load_user_genders(
+    models_dirs: Iterable[Path] | Path | str | None = None,
+) -> dict:
+    """อ่าน voices.json จากทุกโฟลเดอร์ (โฟลเดอร์แรกมีสิทธิ์ทับ)"""
+    merged: dict = {}
+    for directory in _model_dirs(models_dirs):
+        for key, value in _read_genders_file(Path(directory) / "voices.json").items():
+            merged.setdefault(key, value)
+    return merged
+
+
+def gender_for(
+    voice_key: str,
+    models_dirs: Iterable[Path] | Path | str | None = None,
+) -> Optional[str]:
     """เพศของเสียง: ไฟล์ผู้ใช้มีสิทธิ์ทับตารางในตัว"""
-    user = load_user_genders(models_dir)
+    user = load_user_genders(models_dirs)
     value = user.get(voice_key, KNOWN_GENDERS.get(voice_key))
     return value if value in ("male", "female") else None
 
@@ -311,9 +462,11 @@ STARTER_PACK = [
 ]
 
 
-def starter_missing(models_dir: Path) -> list[str]:
+def starter_missing(
+    models_dirs: Iterable[Path] | Path | str | None = None,
+) -> list[str]:
     """รายชื่อเสียงในแพ็กพื้นฐานที่ยังไม่ได้ติดตั้ง"""
-    return [key for key in STARTER_PACK if not is_downloaded(key, models_dir)]
+    return [key for key in STARTER_PACK if not is_downloaded(key, models_dirs)]
 
 
 GENDER_LABELS = {"male": "ชาย", "female": "หญิง", None: "ไม่ระบุ"}
