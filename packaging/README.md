@@ -34,7 +34,7 @@ mkdir -p build-tools/wix && cd build-tools/wix && unzip -oq ../wix.nupkg
 
 ```bat
 build_exe.bat   REM dist\voice-toner\voice-toner.exe (คัดลอกโมเดล/แคช + smoke test)
-build_msi.bat   REM voice-toner-<version>.msi + voice-toner-<version>-portable.zip
+build_msi.bat   REM releases\<version>\voice-toner-<version>.msi + voice-toner-<version>-portable.zip
 ```
 
 - MSI จะ**ฝังโมเดลเสียงพื้นฐานทั้งหมด** (คัดลอกจาก `models/`) พร้อมแคชแคตตาล็อก (`cache/voices.json`) ผู้ใช้ติดตั้งแล้วใช้ได้ทันทีแบบออฟไลน์

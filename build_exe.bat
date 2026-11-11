@@ -37,5 +37,5 @@ if exist "dist\voice-toner\portable.flag" del "dist\voice-toner\portable.flag" >
 
 echo.
 echo Done: dist\voice-toner\voice-toner.exe
-echo       (run build_msi.bat to create the installer)
+echo       (run build_msi.bat to create the installer in releases\<version>)
 pause

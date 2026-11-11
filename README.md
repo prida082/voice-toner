@@ -52,7 +52,7 @@ voice-toner/
 │
 ├── voice-toner.spec         # คำสั่ง build .exe (PyInstaller)
 ├── build_exe.bat            # สร้าง dist\voice-toner\voice-toner.exe + smoke test
-├── build_msi.bat            # สร้าง voice-toner-<version>.msi + portable zip
+├── build_msi.bat            # สร้าง releases\<version>\voice-toner-<version>.msi + portable zip
 ├── run_app.bat              # ดับเบิลคลิกเปิดโปรแกรมจากซอร์ส (สำหรับพัฒนา/ทดสอบ)
 ├── run_tests.bat            # รันชุดทดสอบ pytest ด้วย .venv
 ├── settings.json            # ค่าปรับแต่งเสียงล่าสุด (สร้างอัตโนมัติ ลบทิ้งได้ = กลับค่าเริ่มต้น)
@@ -226,8 +226,10 @@ python app.py
 | ผลลัพธ์ | คำสั่ง | คำอธิบาย |
 |---|---|---|
 | `dist\voice-toner\voice-toner.exe` | `build_exe.bat` | โปรแกรมแบบโฟลเดอร์เดียว คัดลอกไปเครื่องอื่นได้ (ยังไม่ใช่โหมดพกพาเต็มรูป) |
-| `voice-toner-<version>.msi` | `build_msi.bat` | ตัวติดตั้ง Windows — ติดตั้งลง Program Files + shortcut ใน Start Menu; ข้อมูลผู้ใช้ไปที่ `%LOCALAPPDATA%\voice-toner` |
-| `voice-toner-<version>-portable.zip` | `build_msi.bat` (สร้างพร้อมกัน) | ไฟล์บีบอัดแบบพกพา แตกแล้วใช้ได้ทันที (มี `portable.flag` ทำให้เก็บข้อมูลข้าง `.exe`) |
+| `releases\<version>\voice-toner-<version>.msi` | `build_msi.bat` | ตัวติดตั้ง Windows — ติดตั้งลง Program Files + shortcut ใน Start Menu; ข้อมูลผู้ใช้ไปที่ `%LOCALAPPDATA%\voice-toner` |
+| `releases\<version>\voice-toner-<version>-portable.zip` | `build_msi.bat` (สร้างพร้อมกัน) | ไฟล์บีบอัดแบบพกพา แตกแล้วใช้ได้ทันที (มี `portable.flag` ทำให้เก็บข้อมูลข้าง `.exe`) |
+
+ไฟล์สำหรับแจกจ่ายทุกเวอร์ชันถูกเก็บรวมไว้ที่ `releases\<version>\` (สร้างให้อัตโนมัติตอน build) เช่น `releases\1.0.1\`
 
 - เวอร์ชันของไฟล์ build อ่านจาก `version.py` ที่เดียว (ปัจจุบัน `1.0.1`)
 - ทั้ง MSI และ ZIP **ฝังโมเดลเสียงพื้นฐานทั้ง 4 เสียง** ให้เครื่องที่ติดตั้งใช้งานออฟไลน์ได้ทันที (ขนาดไฟล์ ~300-400 MB) พร้อมแคชแคตตาล็อกสำหรับเปิดครั้งแรกแบบออฟไลน์

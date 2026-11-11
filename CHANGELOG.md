@@ -23,6 +23,7 @@
 - ปรับปรุงการรายงานข้อผิดพลาด: ดัก exception จาก Tk callback, เขียน log, แจ้งผู้ใช้เป็นภาษาที่เลือก
 - `build_exe.bat` คัดลอก `cache/voices.json` ลง `dist` และล้าง `portable.flag` ที่ค้าง
 - `packaging/build_msi.py` อ่านเวอร์ชันจาก `version.py`, ใส่ `portable.flag` เฉพาะ ZIP, คัดลอกแคชแคตตาล็อก และลบไฟล์ทดสอบออกจาก MSI
+- ไฟล์สำหรับแจกจ่าย (.msi / -portable.zip) เก็บไว้ที่ `releases/<version>/` แทนรูทโฟลเดอร์โปรเจกต์
 - `product.wxs` รับเวอร์ชันผ่าน `-dVersion` แทนการแก้เลขในไฟล์
 - README และ `packaging/README.md` อัปเดตตามพฤติกรรมใหม่
 

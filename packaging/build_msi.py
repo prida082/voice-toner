@@ -5,6 +5,8 @@
 ต้องรัน `pyinstaller voice-toner.spec` ให้ได้ dist/voice-toner ก่อน
 WiX binaries ดึงมาจาก NuGet ไว้ที่ build-tools/wix/tools (ไม่ต้องติดตั้งระบบ)
 
+ผลลัพธ์เก็บไว้ที่ releases/<version>/ (ทั้ง .msi และ -portable.zip)
+
 ใช้งาน (จากโฟลเดอร์โปรเจกต์):  python packaging/build_msi.py
 """
 
@@ -26,8 +28,9 @@ APP_DIR = PROJECT / "dist" / "voice-toner"
 BUILD_DIR = PROJECT / "dist" / "msi-build"
 WIX_TOOLS = PROJECT / "build-tools" / "wix" / "tools"
 VERSION = __version__
-MSI_OUT = PROJECT / f"voice-toner-{VERSION}.msi"
-ZIP_OUT = PROJECT / f"voice-toner-{VERSION}-portable.zip"
+RELEASES_DIR = PROJECT / "releases" / VERSION
+MSI_OUT = RELEASES_DIR / f"voice-toner-{VERSION}.msi"
+ZIP_OUT = RELEASES_DIR / f"voice-toner-{VERSION}-portable.zip"
 PORTABLE_MARKER = "portable.flag"
 
 
@@ -126,10 +129,12 @@ def make_portable_zip() -> None:
 
 def main() -> int:
     _configure_stdio()
+    RELEASES_DIR.mkdir(parents=True, exist_ok=True)
     prepare_app_dir()
     make_msi()
     make_portable_zip()
     print("\nเสร็จสิ้น:")
+    print(f"  โฟลเดอร์:  {RELEASES_DIR}")
     print(f"  ตัวติดตั้ง: {MSI_OUT.name}")
     print(f"  แบบพกพา:   {ZIP_OUT.name}")
     return 0

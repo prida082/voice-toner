@@ -9,6 +9,7 @@ venv/
 # ------------------------------------------------ Build outputs (สร้างใหม่ได้ด้วย build_exe.bat / build_msi.bat)
 build/
 dist/
+releases/
 *.msi
 *-portable.zip
 smoke_result.json
